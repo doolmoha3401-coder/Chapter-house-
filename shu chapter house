@@ -1,0 +1,82 @@
+import os, sqlite3, secrets, hmac
+from flask import Flask, request, session, redirect, abort, render_template_string, g
+from werkzeug.security import generate_password_hash, check_password_hash
+app=Flask(__name__)
+app.secret_key=os.environ['SECRET_KEY']
+app.config.update(SESSION_COOKIE_SECURE=True, SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE='Lax', MAX_CONTENT_LENGTH=1024*1024)
+NAME=os.getenv('SITE_NAME','Chapterhouse')
+def db():
+ if 'db' not in g:
+  g.db=sqlite3.connect(os.getenv('DB_PATH','chapterhouse.db'),timeout=15);g.db.row_factory=sqlite3.Row
+  g.db.execute('PRAGMA foreign_keys=ON')
+  g.db.executescript('CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, name TEXT UNIQUE COLLATE NOCASE, password TEXT); CREATE TABLE IF NOT EXISTS novels(id INTEGER PRIMARY KEY, owner INTEGER REFERENCES users(id), title TEXT); CREATE TABLE IF NOT EXISTS chapters(id INTEGER PRIMARY KEY, novel INTEGER REFERENCES novels(id) ON DELETE CASCADE, title TEXT, body TEXT); CREATE TABLE IF NOT EXISTS reports(id INTEGER PRIMARY KEY, chapter INTEGER REFERENCES chapters(id) ON DELETE CASCADE, reporter INTEGER REFERENCES users(id), reason TEXT, UNIQUE(chapter,reporter));')
+ return g.db
+@app.teardown_appcontext
+def close(e):
+ if 'db' in g:g.db.close()
+@app.before_request
+def protect():
+ if request.method=='POST' and (not session.get('csrf') or not hmac.compare_digest(session['csrf'].encode(),request.form.get('csrf','').encode())):abort(403)
+def admin():return bool(session.get('admin'))
+def field(key,limit):
+ v=request.form.get(key,'').strip()
+ if not v or len(v)>limit:abort(400)
+ return v
+base='''<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{{ name }}</title><style>body{margin:0;background:#f7f3ea;color:#242c26;font:18px Georgia}header{background:#234338;color:white;padding:22px max(5%,calc((100% - 850px)/2));display:flex;gap:18px;align-items:center;flex-wrap:wrap}header a{color:white}main{max-width:850px;margin:45px auto;padding:0 20px}article,section{background:#fffdf8;padding:22px;margin:16px 0;border:1px solid #ddd4c6;border-radius:12px}input,textarea,button{font:inherit;padding:10px;border-radius:6px;border:1px solid #aaa}input,textarea{display:block;width:100%;box-sizing:border-box;margin:6px 0 14px}textarea{min-height:180px}button{background:#234338;color:white;cursor:pointer}a{color:#234338}h1{font-size:2.4em}.prose{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.65}.inline{display:inline}</style><header><strong>{{ name }}</strong><a href="/">Library</a>{% if uid %}<a href="/desk">Writer’s desk</a>{% endif %}{% if is_admin %}<a href="/moderation">Moderation</a>{% endif %}{% if uid or is_admin %}<form action="/logout" method="post" class="inline">{{ token() }}<button>Log out</button></form>{% else %}<a href="/login">Log in</a><a href="/register">Sign up</a>{% endif %}</header><main>{% macro unused() %}{% endmacro %}BODY</main></html>'''
+from markupsafe import Markup
+def page(body,**kw):
+ t=session.setdefault('csrf',secrets.token_urlsafe(32))
+ return render_template_string(base.replace('BODY',body),name=NAME,uid=session.get('uid'),is_admin=admin(),token=lambda:Markup('<input type="hidden" name="csrf" value="'+t+'">'),**kw)
+@app.get('/')
+def library():return page('''<h1>Find your next story.</h1>{% for n in rows %}<article><a href="/novel/{{ n.id }}">{{ n.title }}</a> · by {{ n.name }}</article>{% else %}<p>No stories published yet.</p>{% endfor %}''',rows=db().execute('SELECT n.*,u.name FROM novels n JOIN users u ON u.id=n.owner WHERE EXISTS (SELECT 1 FROM chapters c WHERE c.novel=n.id) ORDER BY n.id DESC'))
+@app.route('/<any(login,register,owner):mode>',methods=['GET','POST'])
+def login(mode):
+ if request.method=='POST':
+  pw=field('password',256)
+  if mode=='owner':
+   expected=os.environ.get('OWNER_PASSWORD','');
+   if not expected or not hmac.compare_digest(expected.encode(),pw.encode()):abort(403)
+   session.clear();session['admin']=True;return redirect('/moderation')
+  name=field('username',40);conn=db()
+  if mode=='register':
+   if len(pw)<12:return 'Use a password of at least 12 characters.',400
+   try:
+    conn.execute('INSERT INTO users(name,password) VALUES (?,?)',(name,generate_password_hash(pw)));conn.commit()
+   except sqlite3.IntegrityError:return 'That username is taken.',409
+  u=conn.execute('SELECT * FROM users WHERE name=?',(name,)).fetchone()
+  if not u or not check_password_hash(u['password'],pw):return 'Invalid login.',403
+  session.clear();session['uid']=u['id'];return redirect('/desk')
+ return page('''<h1>{{ heading }}</h1><form method="post">{{ token() }}{% if mode != 'owner' %}<label>Username<input name="username" maxlength="40" required autocomplete="username"></label>{% endif %}<label>Password<input name="password" type="password" maxlength="256" required autocomplete="{{ 'new-password' if mode=='register' else 'current-password' }}"></label><button>Continue</button></form>''',mode=mode,heading={'owner':'Owner login','login':'Log in','register':'Sign up'}[mode])
+@app.post('/logout')
+def logout():session.clear();return redirect('/')
+def writer():
+ if not session.get('uid'):abort(403)
+ return session['uid']
+@app.route('/desk',methods=['GET','POST'])
+def desk():
+ u=writer();d=db()
+ if request.method=='POST':d.execute('INSERT INTO novels(owner,title) VALUES (?,?)',(u,field('title',120)));d.commit();return redirect('/desk')
+ return page('''<h1>Writer’s desk</h1><p>Do not post hate, harassment, or content you don’t have permission to share.</p><form method="post">{{ token() }}<label>New novel title<input name="title" maxlength="120" required></label><button>Create novel</button></form>{% for n in rows %}<section><h2>{{ n.title }}</h2><form method="post" action="/publish/{{ n.id }}">{{ token() }}<label>Chapter title<input name="title" maxlength="120" required></label><label>Chapter text<textarea name="body" maxlength="100000" required></textarea></label><button>Publish chapter</button></form></section>{% endfor %}''',rows=d.execute('SELECT * FROM novels WHERE owner=? ORDER BY id DESC',(u,)))
+@app.post('/publish/<int:i>')
+def publish(i):
+ u=writer();d=db()
+ if not d.execute('SELECT 1 FROM novels WHERE id=? AND owner=?',(i,u)).fetchone():abort(404)
+ d.execute('INSERT INTO chapters(novel,title,body) VALUES (?,?,?)',(i,field('title',120),field('body',100000)));d.commit();return redirect(f'/novel/{i}')
+@app.get('/novel/<int:i>')
+def novel(i):
+ d=db();n=d.execute('SELECT n.*,u.name FROM novels n JOIN users u ON u.id=n.owner WHERE n.id=?',(i,)).fetchone();rows=d.execute('SELECT * FROM chapters WHERE novel=? ORDER BY id',(i,)).fetchall()
+ if not n or (not rows and session.get('uid')!=n['owner'] and not admin()):abort(404)
+ return page('''<h1>{{ novel.title }}</h1><p>By {{ novel.name }}</p>{% for c in rows %}<article><h2>{{ c.title }}</h2><p class="prose">{{ c.body }}</p>{% if uid %}<details><summary>Report chapter</summary><form method="post" action="/report/{{ c.id }}">{{ token() }}<label>Reason<input name="reason" maxlength="500" required></label><button>Send report</button></form></details>{% endif %}</article>{% endfor %}''',novel=n,rows=rows)
+@app.post('/report/<int:i>')
+def report(i):
+ u=writer();d=db()
+ if not d.execute('SELECT 1 FROM chapters WHERE id=?',(i,)).fetchone():abort(404)
+ d.execute('INSERT INTO reports(chapter,reporter,reason) VALUES (?,?,?) ON CONFLICT(chapter,reporter) DO UPDATE SET reason=excluded.reason',(i,u,field('reason',500)));d.commit();return page('<h1>Report sent</h1><p>The site owner can review your report.</p>')
+@app.get('/moderation')
+def moderation():
+ if not admin():abort(403)
+ d=db();return page('''<h1>Moderation</h1><h2>Reader reports</h2>{% for r in reports %}<article><a href="/novel/{{ r.novel }}">{{ r.title }}</a><p>{{ r.reason }}</p></article>{% else %}<p>No reports.</p>{% endfor %}<h2>Published content</h2>{% for c in rows %}<article><a href="/novel/{{ c.novel }}">{{ c.book }} — {{ c.title }}</a><form method="post" action="/remove/chapter/{{ c.id }}" onsubmit="return confirm('Delete this chapter permanently?')">{{ token() }}<button>Delete chapter</button></form><form method="post" action="/remove/novel/{{ c.novel }}" onsubmit="return confirm('Delete this entire novel permanently?')">{{ token() }}<button>Delete novel</button></form></article>{% else %}<p>No published chapters.</p>{% endfor %}''',reports=d.execute('SELECT r.reason,c.title,c.novel FROM reports r JOIN chapters c ON c.id=r.chapter ORDER BY r.id DESC'),rows=d.execute('SELECT c.*,n.title AS book FROM chapters c JOIN novels n ON n.id=c.novel ORDER BY c.id DESC'))
+@app.post('/remove/<any(chapter,novel):kind>/<int:i>')
+def remove(kind,i):
+ if not admin():abort(403)
+ d=db();d.execute('DELETE FROM '+{'chapter':'chapters','novel':'novels'}[kind]+' WHERE id=?',(i,));d.commit();return redirect('/moderation')
